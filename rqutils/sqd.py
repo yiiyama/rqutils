@@ -353,14 +353,15 @@ def run_sqd(
         if log_level <= logging.DEBUG:
             jax.debug.print(ordered=True)("Precomputing xsources")
 
-        xsources = jax.lax.scan(lambda _, x: (None, get_xsource(x, states_u)), None, hamiltonian.x)[
-            1
-        ]
         if mesh.size > 1:
-            # We will not be performing sorts on states any more - shard the array
+            # get_xsource works on sharded states; no more full sorts are needed after this point
             if log_level <= logging.DEBUG:
                 jax.debug.print(ordered=True)("Sharding states array")
             states_u = jax.reshard(states_u, P(axis_names, None))
+
+        xsources = jax.lax.scan(lambda _, x: (None, get_xsource(x, states_u)), None, hamiltonian.x)[
+            1
+        ]
 
     if options.cache_strategy[1] == 1:
         if log_level <= logging.DEBUG:
@@ -525,7 +526,16 @@ def get_xsource(
     `T[k] = (S^X)[i-N]` (`i >= N`). Then, if `T[k] == T[k+1]`, `A[I[k]] = I[k+1] - N`. On the other
     hand, `T[k] != T[k+1]` where `I[k] < N` implies that the source bitstring does not exist for
     `S[I[k]]` and therefore `A[I[k]]` must be set to `-1`.
+
+    If `sorted_input` is True and `states_p` is sharded along axis 0, the matching is done shard by
+    shard without ever gathering `S` on a single device (see `_get_xsource_sharded`).
     """
+    if sorted_input and not (mesh := get_abstract_mesh()).empty:
+        spec = jax.typeof(states_p).sharding.spec
+        if len(spec) > 0 and spec[0] is not None:
+            xsource = _get_xsource_sharded(xsignature, states_p, spec[0])
+            return jax.reshard(xsource, P(mesh.axis_names))
+
     size = states_p.shape[0]
     if not sorted_input:
         states_p, sort_indices = uniquify_states(states_p, size, return_indices=True)
@@ -562,6 +572,65 @@ def get_xsource(
     if not (mesh := get_abstract_mesh()).empty:
         xsource = jax.reshard(xsource, P(mesh.axis_names))
     return xsource
+
+
+def _get_xsource_sharded(
+    xsignature: NDArray[np.uint8], states_p: PackedStateList, axes: str | tuple[str, ...]
+) -> jax.Array:
+    """Sharded version of get_xsource for sorted, unique input.
+
+    `states_p` is split along axis 0 into `n` contiguous shards of `m` rows each, which are sorted
+    both within and across shards. Each device first computes `S_loc ^ X` for its own shard. It then
+    visits all `n` shards of `S` one by one (its own first, then the others, brought in with
+    `ppermute`) and, for each visited shard `R`, matches `S_loc ^ X` against `R` with the same
+    concatenate-and-stable-sort trick used in the unsharded case, with `R` placed first so that for
+    equal keys `R` precedes `S_loc ^ X`. Because `S` is unique and `x -> x ^ X` is a bijection, each
+    key occurs at most once in `R` and once in `S_loc ^ X`, and a hit at sorted position `k`
+    (`T[k] == T[k+1]`, `I[k] < m <= I[k+1]`) means `A[I[k+1] - m] = shard_offset + I[k]`.
+
+    Each device sorts `n` arrays of length `2m` instead of one of length `2nm`, and only one shard
+    of `S` is held in addition to the local one at any time. Filler rows (first byte >= 128, see
+    `uniquify_states`) always get -1. The result is sharded along `axes`. Indices are int32.
+    """
+    axes = (axes,) if isinstance(axes, str) else tuple(axes)
+    mesh = get_abstract_mesh()
+    nshards = int(np.prod([mesh.shape[axis] for axis in axes]))
+    # Device i receives from device i + 1, so after t steps device i holds shard (i + t) % n
+    perm = [(i, (i - 1) % nshards) for i in range(nshards)]
+    invalid = np.int32(-1)
+
+    @jax.shard_map(in_specs=(P(), P(axes, None)), out_specs=P(axes))
+    def _local(xsig, local):
+        m, nbytes = local.shape
+        my_idx = jax.lax.axis_index(axes)
+        mapped = jnp.bitwise_xor(local, xsig)  # S_loc ^ X
+        iota = jax.lax.iota(np.int32, 2 * m)
+
+        def match(remote, shard_idx, out):
+            joined = jnp.concatenate([remote, mapped], axis=0)
+            *keys, idx = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=nbytes)
+            keys = jnp.stack(keys, axis=1)  # T
+            hit = (
+                jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # T[k] == T[k+1]
+                & (idx[:-1] < m)  # I[k] is in remote
+                & (idx[1:] >= m)  # I[k+1] is in mapped
+            )
+            target = jnp.where(hit, idx[1:] - m, m)  # m is out of bounds -> dropped
+            return out.at[target].set(shard_idx * m + idx[:-1], mode="drop")
+
+        def step(t, carry):
+            remote, out = carry
+            # Issue the transfer first so that it can overlap with the sort
+            next_remote = jax.lax.ppermute(remote, axes, perm)
+            return next_remote, match(remote, (my_idx + t) % nshards, out)
+
+        # Initialize from local so that the carry is device-varying
+        out = jnp.full_like(local[:, 0], invalid, dtype=np.int32)
+        remote, out = jax.lax.fori_loop(0, nshards - 1, step, (local, out))
+        out = match(remote, (my_idx + nshards - 1) % nshards, out)
+        return jnp.where(local[:, 0] >> 7 == 1, invalid, out)
+
+    return _local(jnp.asarray(xsignature), states_p)
 
 
 @jax.jit
