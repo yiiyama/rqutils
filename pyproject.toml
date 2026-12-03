@@ -35,7 +35,3 @@ docs = ["sphinx", "sphinx-rtd-theme"]
 Homepage = "https://github.com/UTokyo-ICEPP/rqutils"
 Issues = "https://github.com/UTokyo-ICEPP/rqutils/issues"
 Documentation = "https://rqutils.readthedocs.io/en/stable/index.html"
-
-[tool.ruff]
-line-length = 100
-extend-exclude = ["*.ipynb"]

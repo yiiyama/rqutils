@@ -116,14 +116,13 @@ Single-vector LOBPCG API
 
 .. autofunction:: ground_locg
 """
-
-import logging
 from collections.abc import Callable
-
+import logging
+from typing import Optional
+from numpy.typing import DTypeLike, NDArray
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec, get_abstract_mesh
-from numpy.typing import DTypeLike, NDArray
 
 
 def ground_locg(
@@ -132,9 +131,9 @@ def ground_locg(
     args: tuple = (),
     orth: tuple[NDArray, ...] | NDArray = (),
     maxiter: int = 1000,
-    tol: float | None = None,
+    tol: Optional[float] = None,
     vspace: tuple[int, DTypeLike] | None = None,
-    log_level: int = logging.WARNING,
+    log_level: int = logging.WARNING
 ) -> tuple[float, NDArray, int]:
     r"""Single-vector LOBPCG.
 
@@ -158,13 +157,12 @@ def ground_locg(
         orth = (orth,)
 
     if callable(mat):
-        return _ground_locg_callable(
-            mat, xinit, args, orth, maxiter, tol, vspace=vspace, log_level=log_level
-        )
+        return _ground_locg_callable(mat, xinit, args, orth, maxiter, tol, vspace=vspace,
+                                     log_level=log_level)
     return _ground_locg_matrix(mat, xinit, orth, maxiter, tol, log_level=log_level)
 
 
-@jax.jit(static_argnames=["maxiter", "debug", "log_level"])
+@jax.jit(static_argnames=['maxiter', 'debug', 'log_level'])
 def _ground_locg_matrix(
     mat: jax.Array,
     xinit: jax.Array,
@@ -172,23 +170,30 @@ def _ground_locg_matrix(
     maxiter: int,
     tol: jax.Array | float | None,
     debug: bool = False,
-    log_level: int = logging.WARNING,
+    log_level: int = logging.WARNING
 ):
     vspace = None
     if jnp.issubdtype(xinit.dtype, jnp.integer):
         vspace = (mat.shape[1], mat.dtype)
 
     def matvec(x):
-        return jax.lax.dot(
-            mat, x, precision=(jax.lax.Precision.HIGHEST,) * 2, out_sharding=jax.typeof(x).sharding
-        )
+        return jax.lax.dot(mat, x,
+                           precision=(jax.lax.Precision.HIGHEST,) * 2,
+                           out_sharding=jax.typeof(x).sharding)
 
-    return _ground_locg_callable(
-        matvec, xinit, (), orth, maxiter, tol, vspace=vspace, debug=debug, log_level=log_level
-    )
+    return _ground_locg_callable(matvec, xinit, (), orth, maxiter, tol,
+                                 vspace=vspace, debug=debug, log_level=log_level)
 
 
-@jax.jit(static_argnames=["matvec", "maxiter", "vspace", "debug", "log_level"])
+@jax.jit(
+    static_argnames=[
+        'matvec',
+        'maxiter',
+        'vspace',
+        'debug',
+        'log_level'
+    ]
+)
 def _ground_locg_callable(
     matvec: Callable[[jax.Array], jax.Array],
     xinit: jax.Array | int,
@@ -198,7 +203,7 @@ def _ground_locg_callable(
     tol: jax.Array | float | None,
     vspace: tuple[int, DTypeLike] | None = None,
     debug: bool = False,
-    log_level: int = logging.WARNING,
+    log_level: int = logging.WARNING
 ):
     orth = tuple(v / jnp.linalg.norm(v) for v in orth)
 
@@ -210,10 +215,9 @@ def _ground_locg_callable(
             sharding = PartitionSpec(mesh.axis_names)
         else:
             sharding = None
-
-        xinit = (
-            jax.lax.broadcasted_iota(xinit.dtype, (ndim,), 0, out_sharding=sharding) == xinit
-        ).astype(dtype)
+            
+        xinit = (jax.lax.broadcasted_iota(xinit.dtype, (ndim,), 0, out_sharding=sharding)
+                 == xinit).astype(dtype)
         if orth:
             xinit = _project_out(orth, xinit)
 
@@ -228,20 +232,20 @@ def _ground_locg_callable(
         if kappa is None:
             kappa = jnp.zeros(3, dtype=xcurr.dtype)
         if reltol is None:
-            reltol = jnp.array(0.0)
+            reltol = jnp.array(0.)
         if converged is None:
             converged = jnp.array(False)
 
         return {
-            "x": xcurr,
-            "y": ycurr,
-            "r": rcurr,
-            "theta": theta,
-            "rho": rho,
-            "kappa": kappa,
-            "sas": sas,
-            "reltol": reltol,
-            "converged": converged,
+            'x': xcurr,
+            'y': ycurr,
+            'r': rcurr,
+            'theta': theta,
+            'rho': rho,
+            'kappa': kappa,
+            'sas': sas,
+            'reltol': reltol,
+            'converged': converged
         }
 
     def compute_sas(*vectors):
@@ -306,21 +310,21 @@ def _ground_locg_callable(
             return theta, xnext, ynext, rnext, kappa
 
         theta, xnext, ynext, rnext, kappa = jax.lax.cond(
-            norm_rcurr == 0.0,
+            norm_rcurr == 0.,
             lambda: (state[0], xcurr, jnp.zeros_like(xcurr), rcurr, jnp.zeros(2)),
-            r_nonnull,
+            r_nonnull
         )
 
         state = (theta, xnext, ynext, rnext)
         if debug:
-            diag = diagnostics(xnext, ynext, rnext, theta, jnp.insert(kappa, 1, 0.0))
+            diag = diagnostics(xnext, ynext, rnext, theta, jnp.insert(kappa, 1, 0.))
             return state, diag
         return state
 
     def body(state):
         xcurr, ycurr, rcurr = state[1:4]
         if log_level <= logging.DEBUG:
-            jax.debug.print("LOCG iteration {}", state[4])
+            jax.debug.print('LOCG iteration {}', state[4])
 
         # Residual basis selection.
         # R is supposed to be already orthogonal to X, but we find that it's necessary to project
@@ -371,22 +375,15 @@ def _ground_locg_callable(
         norm_rnext = jnp.linalg.norm(rnext)
         converged = norm_rnext < tol * reltol
         if log_level <= logging.DEBUG:
-            jax.debug.print("Residual {}, reltol {}, converged: {}", norm_rnext, reltol, converged)
+            jax.debug.print('Residual {}, reltol {}, converged: {}', norm_rnext, reltol, converged)
 
-        state = (
-            theta,
-            xnext,
-            ynext,
-            rnext,
-            state[4] + 1,
-            converged,
-        )
+        state = (theta, xnext, ynext, rnext, state[4] + 1, converged, )
         if debug:
             return state, diagnostics(xnext, ynext, rnext, theta, kappa, reltol, converged)
         return state
 
     if log_level <= logging.DEBUG:
-        jax.debug.print("Performing first LOBPCG steps")
+        jax.debug.print('Performing first LOBPCG steps')
 
     xinit /= jnp.linalg.norm(xinit)
 
@@ -395,7 +392,7 @@ def _ground_locg_callable(
         state, diag0 = vs_iter0
         diag0 = jax.tree.map(lambda a: jnp.expand_dims(a, 0), diag0)
     else:
-        state = vs_iter0
+        state = vs_iter0        
 
     vs_iter1 = body_iter1(state)
     if debug:
@@ -406,12 +403,17 @@ def _ground_locg_callable(
 
     state += (jnp.array(0), jnp.array(False))
     if debug:
-        state, diagnostics = jax.lax.scan(lambda s, _: body(s), state, length=maxiter)
-        diagnostics = jax.tree.map(
-            lambda d0, d1, dr: jnp.concatenate([d0, d1, dr], axis=0), diag0, diag1, diagnostics
+        state, diagnostics = jax.lax.scan(
+            lambda s, _: body(s), state, length=maxiter
         )
+        diagnostics = jax.tree.map(lambda d0, d1, dr: jnp.concatenate([d0, d1, dr], axis=0),
+                                   diag0, diag1, diagnostics)
     else:
-        state = jax.lax.while_loop(lambda s: jnp.logical_and(s[4] < maxiter, ~s[5]), body, state)
+        state = jax.lax.while_loop(
+            lambda s: jnp.logical_and(s[4] < maxiter, ~s[5]),
+            body,
+            state
+        )
 
     niter = state[4]
     eigval = state[0]
@@ -445,7 +447,7 @@ def _project_out(basis, vector, normalize=True, rounds=2):
             vector -= vb * ip
         if normalize and iround < rounds:
             norm = jnp.linalg.norm(vector)
-            vector /= jnp.where(norm == 0.0, 1.0, norm)
+            vector /= jnp.where(norm == 0., 1., norm)
 
     if normalize:
         vector *= (jnp.linalg.norm(vector) >= 0.99).astype(vector.dtype)
@@ -468,13 +470,11 @@ def eigenpair_2x2(mat: jax.Array) -> tuple[jax.Array, jax.Array]:
     d = jnp.diagonal(mat).real
     det = jnp.prod(d) - jnp.square(jnp.abs(mat[1, 0]))
     tr = jnp.sum(d)
-    eigval = (tr - jnp.sqrt(tr * tr - 4.0 * det)) * 0.5
-    eigvec = jnp.array(
-        [(d[1] - eigval + mat[1, 0].conjugate()) / (d[0] - eigval + mat[1, 0]), -1.0]
-    )
+    eigval = (tr - jnp.sqrt(tr * tr - 4. * det)) * 0.5
+    eigvec = jnp.array([(d[1] - eigval + mat[1, 0].conjugate()) / (d[0] - eigval + mat[1, 0]), -1.])
     # Somehow dividing by jnp.linalg.norm(eigvec) causes compile time to explode..
     # Apparently jnp.sum really hates small arrays
-    eigvec /= jnp.sqrt(eigvec[0].real * eigvec[0].real + eigvec[0].imag * eigvec[0].imag + 1.0)
+    eigvec /= jnp.sqrt(eigvec[0].real * eigvec[0].real + eigvec[0].imag * eigvec[0].imag + 1.)
     return eigval, eigvec
 
 
@@ -492,31 +492,23 @@ def eigenpair_3x3(mat: jax.Array) -> tuple[jax.Array, jax.Array]:
     c1 = jnp.sum(d * jnp.roll(d, 1)) - jnp.sum(modod)
     c0 = jnp.sum(d * modod[::-1])
     c0 -= jnp.prod(d)
-    c0 -= 2.0 * (mat[0, 2] * mat[1, 0] * mat[2, 1]).real
-    p = jnp.square(c2) - 3.0 * c1
+    c0 -= 2. * (mat[0, 2] * mat[1, 0] * mat[2, 1]).real
+    p = jnp.square(c2) - 3. * c1
     q = -13.5 * c0 - c2 * c2 * c2 + 4.5 * c2 * c1
-    phi = (
-        jnp.atan2(jnp.sqrt(27.0 * (0.25 * jnp.square(c1) * (p - c1) + c0 * (q + 6.75 * c0))), q)
-        / 3.0
-    )
+    phi = jnp.atan2(
+        jnp.sqrt(27. * (0.25 * jnp.square(c1) * (p - c1) + c0 * (q + 6.75 * c0))),
+        q
+    ) / 3.
     cphi = jnp.cos(phi)
     sphi = jnp.sin(phi)
-    xmin = jnp.min(
-        jnp.array([2.0 * cphi, -cphi - jnp.sqrt(3.0) * sphi, -cphi + jnp.sqrt(3.0) * sphi])
-    )
-    eigval = jnp.sqrt(p) / 3.0 * xmin - c2 / 3.0
+    xmin = jnp.min(jnp.array([2. * cphi, -cphi - jnp.sqrt(3.) * sphi, -cphi + jnp.sqrt(3.) * sphi]))
+    eigval = jnp.sqrt(p) / 3. * xmin - c2 / 3.
     v0 = mat[:, 1].at[1].subtract(eigval)
     v1 = mat[:, 2].at[2].subtract(eigval)
     eigvec = jnp.cross(v0, v1).conjugate()
     re = eigvec.real
     im = eigvec.imag
     # jnp.sum() hates small arrays
-    eigvec /= jnp.sqrt(
-        re[0] * re[0]
-        + re[1] * re[1]
-        + re[2] * re[2]
-        + im[0] * im[0]
-        + im[1] * im[1]
-        + im[2] * im[2]
-    )
+    eigvec /= jnp.sqrt(re[0] * re[0] + re[1] * re[1] + re[2] * re[2]
+                       + im[0] * im[0] + im[1] * im[1] + im[2] * im[2])
     return eigval, eigvec

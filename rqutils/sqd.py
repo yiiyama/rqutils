@@ -153,38 +153,32 @@ SQD API
 .. autofunction:: sqd
 .. autofunction:: hproj
 """
-
+from collections.abc import Callable, Sequence
 import logging
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from numbers import Number
-from typing import Any
-
+from dataclasses import dataclass
+from typing import Any, Optional
+import numpy as np
+from numpy.typing import NDArray
+from scipy.sparse import csr_array, coo_array
 import jax
 import jax.numpy as jnp
-import numpy as np
-from jax.sharding import NamedSharding, get_abstract_mesh
-from jax.sharding import PartitionSpec as P
-from numpy.typing import NDArray
-from scipy.sparse import coo_array, csr_array
-
-from rqutils.ground_locg import ground_locg
+from jax.sharding import PartitionSpec as P, NamedSharding, get_abstract_mesh
 from rqutils.paulis.symplectic import PauliSumXZ
+from rqutils.ground_locg import ground_locg
 
 LOG = logging.getLogger(__name__)
 
 type HamiltonianInput = PauliSumXZ | tuple[Sequence[str], Sequence[Number]]
 try:
     from qiskit.quantum_info import SparsePauliOp
-
     HamiltonianInput |= SparsePauliOp
 except ImportError:
     pass
 type Vector = np.ndarray[tuple[int], np.dtype[np.inexact]]
 type StateList = np.ndarray[tuple[int, int], np.dtype[np.uint8]]
 type PackedStateList = np.ndarray[tuple[int, int], np.dtype[np.uint8]]
-
 
 @dataclass(frozen=True)
 class SQDOptions:
@@ -207,13 +201,13 @@ class SQDOptions:
 def sqd(
     hamiltonian: HamiltonianInput,
     states: StateList,
-    states_size: int | None = None,
-    options: SQDOptions | dict[str, Any] | None = None,
+    states_size: Optional[int] = None,
+    options: Optional[SQDOptions | dict[str, Any]] = None
 ) -> float | tuple[float, Vector, StateList]:
     r"""Perform a sample-based quantum diagonalization of the Hamiltonian.
 
     The Hamiltonian can be given in three different forms:
-
+    
     * A tuple of two lists, where the first list enumerates the Pauli strings :math:`Q` as strs and
       the second contains the coefficients :math:`\alpha`.
     * Qiskit SparsePauliOp
@@ -248,12 +242,12 @@ def sqd(
     if states_size is None:
         states_size = states.shape[0]
     if states_size < states.shape[0]:
-        raise ValueError("states_size smaller than the states array length")
+        raise ValueError('states_size smaller than the states array length')
     if not isinstance(hamiltonian, PauliSumXZ):
         hamiltonian = PauliSumXZ.from_paulisum(hamiltonian, force_real=True, add_padding=True)
 
     if not (mesh := get_abstract_mesh()).empty and (resid := states_size % mesh.size) != 0:
-        LOG.debug("Adjusting states_size to make the array divisible by %d", mesh.size)
+        LOG.debug('Adjusting states_size to make the array divisible by %d', mesh.size)
         states_size += mesh.size - resid
 
     # Need an extra left zero bit to distinguish fill-in states from the inputs after
@@ -262,10 +256,10 @@ def sqd(
     # Perhaps write a new ufunc if this becomes too slow for very large input?
     states_p = np.packbits(np.pad(states.astype(np.uint8), {1: (1, 0)}), axis=1)
 
-    LOG.debug("Starting SQD with array size %s", states_size)
+    LOG.debug('Starting SQD with array size %s', states_size)
     start = time.time()
     result = run_sqd(hamiltonian, states_p, states_size, options)
-    LOG.info("Found ground eigenpair in %f seconds.", time.time() - start)
+    LOG.info('Found ground eigenpair in %f seconds.', time.time() - start)
     eigval = float(result[0])
     if not options.return_eigvec and not options.return_niter:
         return eigval
@@ -273,7 +267,7 @@ def sqd(
     retval = (eigval,)
     if options.return_eigvec:
         eigvec, states_u, subspace_dim = result[1:]
-        basis_states = np.unpackbits(states_u[:subspace_dim], axis=-1)[:, 1 : 1 + states.shape[1]]
+        basis_states = np.unpackbits(states_u[:subspace_dim], axis=-1)[:, 1:1 + states.shape[1]]
         retval += (np.array(eigvec[:subspace_dim]), basis_states)
     if options.return_niter:
         retval += (result[-1],)
@@ -281,12 +275,14 @@ def sqd(
 
 
 def hproj(
-    hamiltonian: HamiltonianInput, states: StateList, unique_states: bool = False
+    hamiltonian: HamiltonianInput,
+    states: StateList,
+    unique_states: bool = False
 ) -> csr_array:
     """Return the Hamiltonian projected onto the given subspace.
 
     The Hamiltonian can be given in three different forms:
-
+    
     * A tuple of two lists, where the first list enumerates the Pauli strings :math:`Q` as strs and
       the second contains the coefficients :math:`\alpha`.
     * Qiskit SparsePauliOp
@@ -326,13 +322,19 @@ def hproj(
     return csr_array(coo_array((data, (rows, cols))))
 
 
-@jax.jit(static_argnames=["states_size", "options", "log_level"])
+@jax.jit(
+    static_argnames=[
+        'states_size',
+        'options',
+        'log_level'
+    ]
+)
 def run_sqd(
     hamiltonian: PauliSumXZ,
     states_p: PackedStateList,
     states_size: int,
     options: SQDOptions | None = None,
-    log_level: int = logging.INFO,
+    log_level: int = logging.INFO
 ) -> tuple[float] | tuple[float, jax.Array, jax.Array, int]:
     """JIT-compiled part of the SQD function."""
     mesh = get_abstract_mesh()
@@ -342,39 +344,43 @@ def run_sqd(
         options = SQDOptions()
 
     if log_level <= logging.DEBUG:
-        jax.debug.print(ordered=True)("Uniquifying states (size {})", states_size)
+        jax.debug.print(ordered=True)('Uniquifying states (size {})', states_size)
 
     states_u = uniquify_states(states_p, states_size)
 
     if options.cache_strategy[0] > 0:
         if log_level <= logging.DEBUG:
-            jax.debug.print(ordered=True)("Precomputing xsources")
+            jax.debug.print(ordered=True)('Precomputing xsources')
 
-        xsources = jax.lax.scan(lambda _, x: (None, get_xsource(x, states_u)), None, hamiltonian.x)[
-            1
-        ]
+        xsources = jax.lax.scan(
+            lambda _, x: (None, get_xsource(x, states_u)),
+            None,
+            hamiltonian.x
+        )[1]
         if mesh.size > 1:
             # We will not be performing sorts on states any more - shard the array
             if log_level <= logging.DEBUG:
-                jax.debug.print(ordered=True)("Sharding states array")
+                jax.debug.print(ordered=True)('Sharding states array')
             states_u = jax.reshard(states_u, P(axis_names, None))
 
     if options.cache_strategy[1] == 1:
         if log_level <= logging.DEBUG:
-            jax.debug.print(ordered=True)("Precomputing sign bits of diagonals")
+            jax.debug.print(ordered=True)('Precomputing sign bits of diagonals')
 
         diag_signs = jax.lax.scan(
-            lambda _, z: (None, get_diag_signs(z, states_u)), None, hamiltonian.z
+            lambda _, z: (None, get_diag_signs(z, states_u)),
+            None,
+            hamiltonian.z
         )[1]
 
     elif options.cache_strategy[1] == 2:
         if log_level <= logging.DEBUG:
-            jax.debug.print(ordered=True)("Precomputing diagonals")
+            jax.debug.print(ordered=True)('Precomputing diagonals')
 
         diagonals = jax.lax.scan(
             lambda _, v: (None, get_diagonal(v[0], v[1], states_u)),
             None,
-            (hamiltonian.z, hamiltonian.c),
+            (hamiltonian.z, hamiltonian.c)
         )[1]
 
     match options.cache_strategy:
@@ -391,10 +397,7 @@ def run_sqd(
             matvec = apply_h_x_cached
             args = (xsources, hamiltonian.z, hamiltonian.c, states_u)
             in_specs = (
-                P(None, axis_names),
-                P(None, None, None),
-                P(None, None),
-                P(axis_names, None),
+                P(None, axis_names), P(None, None, None), P(None, None), P(axis_names, None)
             )
         case (1, 1):
             matvec = apply_h_xs_cached
@@ -422,24 +425,22 @@ def run_sqd(
         return 0
 
     if log_level <= logging.DEBUG:
-        jax.debug.print(ordered=True)("Generating vinit")
+        jax.debug.print(ordered=True)('Generating vinit')
 
-    vinit = jax.lax.cond(jnp.all(hamiltonian.x[0] == 0), vinit_from_min_diag, vinit_nodiag)
+    vinit = jax.lax.cond(
+        jnp.all(hamiltonian.x[0] == 0),
+        vinit_from_min_diag,
+        vinit_nodiag
+    )
 
     if log_level <= logging.DEBUG:
-        jax.debug.print(ordered=True)(
-            "Starting minimization with cache_strategy {}", options.cache_strategy
-        )
+        jax.debug.print(ordered=True)('Starting minimization with cache_strategy {}',
+                                      options.cache_strategy)
 
-    eigval, eigvec, niter = ground_locg(
-        matvec,
-        vinit,
-        args=args,
-        maxiter=options.locg_maxiter,
-        tol=options.locg_tol,
-        vspace=(states_size, hamiltonian.c.dtype),
-        log_level=log_level,
-    )
+    eigval, eigvec, niter = ground_locg(matvec, vinit, args=args, maxiter=options.locg_maxiter,
+                                        tol=options.locg_tol,
+                                        vspace=(states_size, hamiltonian.c.dtype),
+                                        log_level=log_level)
     result = (eigval,)
     if options.return_eigvec:
         if mesh.size > 1:
@@ -452,9 +453,11 @@ def run_sqd(
     return result
 
 
-@jax.jit(static_argnames=["states_size", "return_indices"])
+@jax.jit(static_argnames=['states_size', 'return_indices'])
 def uniquify_states(
-    states_p: PackedStateList, states_size: int, return_indices: bool = False
+    states_p: PackedStateList,
+    states_size: int,
+    return_indices: bool = False
 ) -> StateList:
     """A stripped-down implementation of jnp.unique.
 
@@ -471,26 +474,30 @@ def uniquify_states(
     total_unique = jnp.sum(is_unique, dtype=np.int32) + 1
     # This cumsum(bincount(cumsum)) accounts for the uniqueness of the 0th element
     idx_unique = jnp.cumsum(
-        jnp.bincount(jnp.cumsum(is_unique, dtype=np.int32), length=states_size), dtype=np.int32
+        jnp.bincount(
+            jnp.cumsum(is_unique, dtype=np.int32),
+            length=states_size
+        ),
+        dtype=np.int32
     )
     # Finally flag out filler slots by setting total_unique: to -1
     if states_size != states_p.shape[0]:
         iota = jax.lax.broadcasted_iota(np.int32, (states_size,), 0)
     idx_unique = jnp.where(iota < total_unique, idx_unique, -1)
     # With wrap_negative_indices=False we'll have 255 for filler slots
-    uniquified = states_srt.at[idx_unique].get(
-        mode="fill", fill_value=255, wrap_negative_indices=False
-    )
+    uniquified = states_srt.at[idx_unique].get(mode='fill', fill_value=255,
+                                               wrap_negative_indices=False)
     if return_indices:
-        return uniquified, perm.at[idx_unique].get(
-            mode="fill", fill_value=-1, wrap_negative_indices=False
-        )
+        return uniquified, perm.at[idx_unique].get(mode='fill', fill_value=-1,
+                                                   wrap_negative_indices=False)
     return uniquified
 
 
-@jax.jit(static_argnames=["sorted_input"])
+@jax.jit(static_argnames=['sorted_input'])
 def get_xsource(
-    xsignature: NDArray[np.uint8], states_p: PackedStateList, sorted_input: bool = True
+    xsignature: NDArray[np.uint8],
+    states_p: PackedStateList,
+    sorted_input: bool = True
 ) -> jax.Array:
     """Return an index array into the source of an X operation.
 
@@ -530,23 +537,22 @@ def get_xsource(
     source_idx = jnp.where(
         jnp.all(jnp.equal(joined_sorted[:-1], joined_sorted[1:]), axis=1),  # T[k] == T[k+1]
         idx_sorted[1:] - size,  # I[k+1] - N
-        invalid,
+        invalid
     )
     # Stripped-down jnp.nonzero implementation (with dtype control; othersize int64 is used
     # unnecessarily)
     tposition = jnp.cumsum(
-        jnp.bincount(jnp.cumsum(idx_sorted < size, dtype=np.int32), length=size), dtype=np.int32
+        jnp.bincount(
+            jnp.cumsum(idx_sorted < size, dtype=np.int32),
+            length=size
+        ),
+        dtype=np.int32
     )
-    xsource = source_idx.at[tposition].get(mode="fill", fill_value=invalid)
+    xsource = source_idx.at[tposition].get(mode='fill', fill_value=invalid)
     if not sorted_input:
-        xsource = (
-            jnp.arange(size)
-            .at[sort_indices]
-            .set(
-                sort_indices.at[xsource].get(
-                    mode="fill", fill_value=invalid, wrap_negative_indices=False
-                )
-            )
+        xsource = jnp.arange(size).at[sort_indices].set(
+            sort_indices.at[xsource].get(mode='fill', fill_value=invalid,
+                                         wrap_negative_indices=False)
         )
     if not (mesh := get_abstract_mesh()).empty:
         xsource = jax.reshard(xsource, P(mesh.axis_names))
@@ -554,7 +560,10 @@ def get_xsource(
 
 
 @jax.jit
-def get_diag_signs(zsignatures: NDArray[np.uint8], states: StateList) -> jax.Array:
+def get_diag_signs(
+    zsignatures: NDArray[np.uint8],
+    states: StateList
+) -> jax.Array:
     """Return the packed sign bits."""
     out_sharding = jax.typeof(states).sharding
 
@@ -563,7 +572,11 @@ def get_diag_signs(zsignatures: NDArray[np.uint8], states: StateList) -> jax.Arr
         sign_bits = jnp.sum(jnp.bitwise_count(states & zsignature), axis=1, dtype=np.uint8) & 1
         # bits and bytes are counted from the left
         out = out.at[:, ibyte].add(sign_bits << (7 - ibit), out_sharding=out_sharding)
-        ibyte, ibit = jax.lax.cond(ibit == 7, lambda: (ibyte + 1, 0), lambda: (ibyte, ibit + 1))
+        ibyte, ibit = jax.lax.cond(
+            ibit == 7,
+            lambda: (ibyte + 1, 0),
+            lambda: (ibyte, ibit + 1)
+        )
         return (out, ibyte, ibit), None
 
     num_bytes = np.ceil(zsignatures.shape[0] / 8).astype(int)
@@ -572,12 +585,14 @@ def get_diag_signs(zsignatures: NDArray[np.uint8], states: StateList) -> jax.Arr
 
 
 @jax.jit
-def compute_diagonal(diag_signs: NDArray[np.uint8], coeffs: NDArray[np.inexact]) -> jax.Array:
+def compute_diagonal(
+    diag_signs: NDArray[np.uint8],
+    coeffs: NDArray[np.inexact]
+) -> jax.Array:
     """Compute the diagonals from the sign bits and coefficients."""
-
     def cond_fn(val):
         iterm = val[1]
-        return jnp.logical_and(iterm < coeffs.shape[0], jnp.not_equal(coeffs[iterm], 0.0))
+        return jnp.logical_and(iterm < coeffs.shape[0], jnp.not_equal(coeffs[iterm], 0.))
 
     def add_diag(val):
         diagonal, iterm = val
@@ -585,55 +600,54 @@ def compute_diagonal(diag_signs: NDArray[np.uint8], coeffs: NDArray[np.inexact])
         ibyte = iterm // 8
         ibit = iterm & 255
         signed = (diag_signs[:, ibyte] >> (7 - ibit)) & 1
-        signs = 1.0 - 2.0 * signed
+        signs = 1. - 2. * signed
         return diagonal + coeff * signs, iterm + 1
 
     signs_sharding = jax.typeof(diag_signs).sharding
     out_sharding = NamedSharding(signs_sharding.mesh, P(signs_sharding.spec[0]))
     init = jnp.zeros(diag_signs.shape[0], dtype=coeffs.dtype, out_sharding=out_sharding)
-    if varying_axes := jax.typeof(diag_signs).manual_axis_type.varying:
-        init = jax.lax.pcast(init, tuple(varying_axes), to="varying")
+    if (varying_axes := jax.typeof(diag_signs).manual_axis_type.varying):
+        init = jax.lax.pcast(init, tuple(varying_axes), to='varying')
     return jax.lax.while_loop(cond_fn, add_diag, (init, 0))[0]
 
 
 @jax.jit
 def get_diagonal(
-    zsignatures: NDArray[np.uint8], coeffs: NDArray[np.inexact], states: StateList
+    zsignatures: NDArray[np.uint8],
+    coeffs: NDArray[np.inexact],
+    states: StateList
 ) -> jax.Array:
     """Return the fully composed diagonals for one X signature."""
-
     # Null terms are removed with hamiltonian.simplify() so we iterate until we hit coeff=0
     def cond_fn(val):
         iterm = val[1]
-        return jnp.logical_and(iterm < coeffs.shape[0], jnp.not_equal(coeffs[iterm], 0.0))
+        return jnp.logical_and(iterm < coeffs.shape[0], jnp.not_equal(coeffs[iterm], 0.))
 
     def add_diag(val):
         diagonal, iterm = val
         zsignature = zsignatures[iterm]
         coeff = coeffs[iterm]
         signed = jnp.sum(jnp.bitwise_count(states & zsignature), axis=1, dtype=np.uint8) & 1
-        signs = 1.0 - 2.0 * signed
+        signs = 1. - 2. * signed
         return diagonal + coeff * signs, iterm + 1
 
     states_sharding = jax.typeof(states).sharding
     out_sharding = NamedSharding(states_sharding.mesh, P(states_sharding.spec[0]))
     init = jnp.zeros(states.shape[0], dtype=coeffs.dtype, out_sharding=out_sharding)
-    if varying_axes := jax.typeof(states).manual_axis_type.varying:
-        init = jax.lax.pcast(init, tuple(varying_axes), to="varying")
+    if (varying_axes := jax.typeof(states).manual_axis_type.varying):
+        init = jax.lax.pcast(init, tuple(varying_axes), to='varying')
     return jax.lax.while_loop(cond_fn, add_diag, (init, 0))[0]
 
 
 @jax.jit
 def apply_xgrp(
-    xsource: NDArray[np.int32], diagonal: NDArray[np.inexact], vec: NDArray[np.inexact]
+    xsource: NDArray[np.int32],
+    diagonal: NDArray[np.inexact],
+    vec: NDArray[np.inexact]
 ) -> jax.Array:
     """Gather vector entries from the source indices and multiply them with diagonals."""
-    xvec = vec.at[xsource].get(
-        mode="fill",
-        fill_value=0.0,
-        wrap_negative_indices=False,
-        out_sharding=jax.typeof(xsource).sharding,
-    )
+    xvec = vec.at[xsource].get(mode='fill', fill_value=0., wrap_negative_indices=False,
+                               out_sharding=jax.typeof(xsource).sharding)
     return xvec * diagonal
 
 
@@ -643,10 +657,9 @@ def apply_h(
     xsignatures: NDArray[np.uint8],
     zsignatures: NDArray[np.uint8],
     coeffs: NDArray[np.inexact],
-    states: StateList,
+    states: StateList
 ) -> jax.Array:
     """Return Hv using X and Z signatures and Pauli coefficients."""
-
     def fn(out, val):
         xsig, zsigs, cs = val
         xsource = get_xsource(xsig, states)
@@ -662,10 +675,9 @@ def apply_h_s_cached(
     xsignatures: NDArray[np.uint8],
     states: StateList,
     diag_signs: NDArray[np.uint8],
-    coeffs: NDArray[np.inexact],
+    coeffs: NDArray[np.inexact]
 ) -> jax.Array:
     """Return Hv using X signatures, precomputed Z signs, and Pauli coefficients."""
-
     def fn(out, val):
         xsig, signs, cs = val
         xsource = get_xsource(xsig, states)
@@ -680,10 +692,9 @@ def apply_h_z_cached(
     vec: NDArray[np.inexact],
     xsignatures: NDArray[np.uint8],
     states: StateList,
-    diagonals: NDArray[np.inexact],
+    diagonals: NDArray[np.inexact]
 ) -> jax.Array:
     """Return Hv using X signatures and precomputed diagonals data."""
-
     def fn(out, val):
         xsource = get_xsource(val[0], states)
         return out + apply_xgrp(xsource, val[1], vec), None
@@ -698,10 +709,9 @@ def apply_h_x_cached(
     coeffs: NDArray[np.inexact],
     states_block: StateList,
     out_block: NDArray[np.inexact],
-    offset: int,
+    offset: int
 ) -> jax.Array:
     """Return Hv using precomputed xsources, Z signatures, and Pauli coefficients."""
-
     def fn(out, val):
         xsource, zsigs, cs = val
         diagonal = get_diagonal(zsigs, cs, states_block)
@@ -717,10 +727,9 @@ def apply_h_xs_cached(
     diag_signs: NDArray[np.uint8],
     coeffs: NDArray[np.inexact],
     out_block: NDArray[np.inexact],
-    offset: int,
+    offset: int
 ) -> jax.Array:
     """Return Hv using precomputed xsources and diagonals data."""
-
     def fn(out, val):
         xsource, dsigns, cs = val
         diagonal = compute_diagonal(dsigns, cs)
@@ -735,19 +744,18 @@ def apply_h_xz_cached(
     xsources: NDArray[np.int32],
     diagonals: NDArray[np.inexact],
     out_block: NDArray[np.inexact],
-    offset: int,
+    offset: int
 ) -> jax.Array:
     """Return Hv using precomputed xsources and diagonals data."""
     return jax.lax.scan(
         lambda out, val: (out + apply_xgrp(val[0] - offset, val[1], vec), None),
         out_block,
-        (xsources, diagonals),
+        (xsources, diagonals)
     )[0]
 
 
 def make_x_cached_matvec(matvec: Callable, in_specs: tuple[P, ...], bundle: int = 1):
     if (mesh := get_abstract_mesh()).size <= 1:
-
         @jax.jit
         def _matvec(vec, *_args):
             _args += (jnp.zeros_like(vec), 0)
@@ -755,7 +763,7 @@ def make_x_cached_matvec(matvec: Callable, in_specs: tuple[P, ...], bundle: int 
 
     else:
         if bundle < 0 or (bundle > 0 and mesh.size % bundle != 0):
-            raise ValueError("bundle must be positive and divide the mesh size evenly")
+            raise ValueError('bundle must be positive and divide the mesh size evenly')
 
         @jax.jit
         @jax.shard_map(in_specs=(P(mesh.axis_names),) + in_specs, out_specs=P(mesh.axis_names))
