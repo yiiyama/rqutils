@@ -38,3 +38,4 @@ Documentation = "https://rqutils.readthedocs.io/en/stable/index.html"
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["*.ipynb"]
