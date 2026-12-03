@@ -286,7 +286,7 @@ def sqd(
 def hproj(
     hamiltonian: HamiltonianInput, states: StateList, unique_states: bool = False
 ) -> csr_array:
-    """Return the Hamiltonian projected onto the given subspace.
+    r"""Return the Hamiltonian projected onto the given subspace.
 
     The Hamiltonian can be given in three different forms:
 
@@ -359,16 +359,20 @@ def run_sqd(
                 jax.debug.print(ordered=True)("Sharding states array")
             states_u = jax.reshard(states_u, P(axis_names, None))
 
-        xsources = jax.lax.scan(lambda _, x: (None, get_xsource(x, states_u)), None, hamiltonian.x)[
-            1
-        ]
+        xsources = jax.lax.scan(
+            lambda _, x: (None, get_xsource(x, states_u)),
+            None,
+            hamiltonian.x
+        )[1]
 
     if options.cache_strategy[1] == 1:
         if log_level <= logging.DEBUG:
             jax.debug.print(ordered=True)("Precomputing sign bits of diagonals")
 
         diag_signs = jax.lax.scan(
-            lambda _, z: (None, get_diag_signs(z, states_u)), None, hamiltonian.z
+            lambda _, z: (None, get_diag_signs(z, states_u)),
+            None,
+            hamiltonian.z
         )[1]
 
     elif options.cache_strategy[1] == 2:
