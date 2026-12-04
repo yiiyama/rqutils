@@ -272,12 +272,16 @@ def sqd(
 
     retval = (eigval,)
     if options.return_eigvec:
-        eigvec, states_u, subspace_dim = result[1:]
+        eigvec, states_u = result[1:3]
         if mesh.size > 1:
             eigvec = jax.reshard(eigvec, P(None))
             states_u = jax.reshard(states_u, P(None, None))
-        basis_states = np.unpackbits(states_u[:subspace_dim], axis=-1)[:, 1 : 1 + states.shape[1]]
-        retval += (np.array(eigvec[:subspace_dim]), basis_states)
+        # Fill-in entries are not necessarily at the end if the states were uniquified shard-wise
+        valid = np.asarray(states_u[:, 0]) >> 7 == 0
+        basis_states = np.unpackbits(np.asarray(states_u)[valid], axis=-1)[
+            :, 1 : 1 + states.shape[1]
+        ]
+        retval += (np.array(eigvec)[valid], basis_states)
     if options.return_niter:
         retval += (result[-1],)
     return retval
@@ -476,7 +480,26 @@ def uniquify_states(
 
     The returned array will have shape (states_size, states_p.shape[1]). If states_size is greater
     than the number of unique states, the residual entries at the end are filled with 255.
+
+    If ``states_p`` is sharded along axis 0 (and ``return_indices`` is False), the states are
+    uniquified shard by shard without ever gathering the full array on one device (see
+    `_uniquify_states_sharded`). The output is then sharded as well, but it is *not* globally
+    sorted, and the fill-in entries are not all at the end of the array: each shard of the output
+    is sorted and padded with 255 at its own end. In this case ``states_size`` must be divisible by
+    the number of shards.
     """
+    if not return_indices and not (mesh := get_abstract_mesh()).empty:
+        spec = jax.typeof(states_p).sharding.spec
+        if len(spec) > 0 and spec[0] is not None:
+            uniquified = _uniquify_states_sharded(states_p, states_size, spec[0])
+            return jax.reshard(uniquified, P(mesh.axis_names, None))
+    return _uniquify_states_local(states_p, states_size, return_indices)
+
+
+def _uniquify_states_local(
+    states_p: PackedStateList, states_size: int, return_indices: bool = False
+) -> StateList:
+    """Single-array implementation of uniquify_states: sorted output, fill-in at the end."""
     # Perform a lexsort
     iota = jax.lax.broadcasted_iota(np.int32, (states_p.shape[0],), 0)
     perm = jax.lax.sort((*states_p.T, iota), dimension=0, num_keys=states_p.shape[1])[-1]
@@ -502,6 +525,108 @@ def uniquify_states(
             mode="fill", fill_value=-1, wrap_negative_indices=False
         )
     return uniquified
+
+
+def _uniquify_states_sharded(
+    states_p: PackedStateList, states_size: int, axes: str | tuple[str, ...]
+) -> StateList:
+    """Sharded version of uniquify_states.
+
+    `states_p` is split along axis 0 into `n` shards. The steps are:
+
+    1. Each device uniquifies its own shard independently, producing `states_size // n` sorted rows
+       with 255-filled rows at the end.
+    2. The (step 1) shards are passed around the ring of devices with `ppermute`, so that at step
+       `t = 1, ..., n // 2` device `i` holds shard `j = (i + t) % n`. Device `i` finds the rows
+       that its local shard and shard `j` have in common using the same concatenate-and-stable-sort
+       trick as in `get_xsource`: with the rows of `j` placed first, `T[k] == T[k+1]` with `I[k]`
+       in `j` and `I[k+1]` in the local shard flags row `I[k+1] - m` of the local shard and row
+       `I[k]` of shard `j` as duplicates of each other. Of the two copies, the one in the shard with
+       the lower index is to be removed.
+    3. Because the unordered pair of shards `{i, j}` is visited from `i` when `j = i + t` for some
+       `t < n / 2` (and, for even `n`, from the lower-indexed device when `t = n / 2`), every pair
+       is compared exactly once and each device sorts only about `n / 2` times. If the copy to be
+       removed is in the local shard, the flag is recorded locally. Otherwise it is recorded in a
+       flag array that travels with the remote shard; after the last step the flag arrays are
+       sent back to the devices that own the shards with one more `ppermute`.
+    4. The flagged rows are removed and the remaining rows are moved to the front of the shard,
+       preserving their order.
+
+    A state present in the shards `i_1 < i_2 < ... < i_k` is removed from all but `i_k`, since in
+    every comparison the copy in the lower-indexed shard is flagged and the flags depend only on
+    the shards from step 1. Each device sorts arrays of `2m` rows (`m = states_size // n`) rather
+    than the full array, which also removes the limit on the array size imposed by `lax.sort`.
+    """
+    axes = (axes,) if isinstance(axes, str) else tuple(axes)
+    mesh = get_abstract_mesh()
+    nshards = int(np.prod([mesh.shape[axis] for axis in axes]))
+    if states_size % nshards != 0:
+        raise ValueError(f"states_size ({states_size}) must be divisible by {nshards}")
+    m = states_size // nshards
+    nsteps = nshards // 2
+    # Device i receives from device i + 1, so after t steps device i holds shard (i + t) % n
+    perm_next = [(i, (i - 1) % nshards) for i in range(nshards)]
+    # Send back to the owner after nsteps steps
+    perm_home = [(i, (i + nsteps) % nshards) for i in range(nshards)]
+
+    @jax.shard_map(in_specs=P(axes, None), out_specs=P(axes, None))
+    def _local(block):
+        local = _uniquify_states_local(block, m)
+        if nshards == 1:
+            return local
+
+        nbytes = local.shape[1]
+        my_idx = jax.lax.axis_index(axes)
+        iota = jax.lax.iota(np.int32, 2 * m)
+
+        def flag_duplicates(t, remote, dup, rdup):
+            joined = jnp.concatenate([remote, local], axis=0)
+            *keys, idx = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=nbytes)
+            keys = jnp.stack(keys, axis=1)  # T
+            hit = (
+                jnp.all(jnp.equal(keys[:-1], keys[1:]), axis=1)  # T[k] == T[k+1]
+                & (idx[:-1] < m)  # I[k] is in remote
+                & (idx[1:] >= m)  # I[k+1] is in local
+            )
+            # The copy in the shard with the lower index is removed. The remote shard has the higher
+            # index unless the ring wrapped around.
+            remote_higher = my_idx + t < nshards
+            local_target = jnp.where(hit & remote_higher, idx[1:] - m, m)  # m -> dropped
+            remote_target = jnp.where(hit & ~remote_higher, idx[:-1], m)
+            dup = dup.at[local_target].set(True, mode="drop")
+            rdup = rdup.at[remote_target].set(True, mode="drop")
+            return dup, rdup
+
+        def check(t, remote, dup, rdup):
+            # Each pair of shards must be compared once. At t = n / 2 (even n), device i and device
+            # i + n / 2 hold each other's shards; the lower-indexed one does the work.
+            active = (2 * t < nshards) | (my_idx + t < nshards)
+            return jax.lax.cond(
+                active, flag_duplicates, lambda t, r, d, rd: (d, rd), t, remote, dup, rdup
+            )
+
+        def step(t, carry):
+            remote, dup, rdup = carry
+            # Issue the transfer first so that it can overlap with the sort
+            next_remote = jax.lax.ppermute(remote, axes, perm_next)
+            dup, rdup = check(t, remote, dup, rdup)
+            # The flags of the remote shard travel with it
+            return next_remote, dup, jax.lax.ppermute(rdup, axes, perm_next)
+
+        # Initialize from local so that the carries are device-varying
+        dup = jnp.zeros_like(local[:, 0], dtype=bool)
+        remote = jax.lax.ppermute(local, axes, perm_next)  # shard (my_idx + 1) % n
+        remote, dup, rdup = jax.lax.fori_loop(1, nsteps, step, (remote, dup, jnp.zeros_like(dup)))
+        dup, rdup = check(nsteps, remote, dup, rdup)
+        # rdup now belongs to shard (my_idx + nsteps) % n
+        dup |= jax.lax.ppermute(rdup, axes, perm_home)
+
+        # Move the surviving rows to the front
+        keep = jnp.logical_not(dup) & (local[:, 0] >> 7 == 0)
+        position = jnp.where(keep, jnp.cumsum(keep, dtype=np.int32) - 1, m)
+        return jnp.full_like(local, 255).at[position].set(local, mode="drop")
+
+    return _local(states_p)
 
 
 @jax.jit(static_argnames=["sorted_input"])
@@ -583,8 +708,9 @@ def _get_xsource_sharded(
 ) -> jax.Array:
     """Sharded version of get_xsource for sorted, unique input.
 
-    `states_p` is split along axis 0 into `n` contiguous shards of `m` rows each, which are sorted
-    both within and across shards. Each device first computes `S_loc ^ X` for its own shard. It then
+    `states_p` is split along axis 0 into `n` contiguous shards of `m` rows each. The rows must be
+    unique (except for filler rows), but their order within and across shards does not matter. Each
+    device first computes `S_loc ^ X` for its own shard. It then
     visits all `n` shards of `S` one by one (its own first, then the others, brought in with
     `ppermute`) and, for each visited shard `R`, matches `S_loc ^ X` against `R` with the same
     concatenate-and-stable-sort trick used in the unsharded case, with `R` placed first so that for
