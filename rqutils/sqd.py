@@ -488,6 +488,7 @@ def uniquify_states(
     is sorted and padded with 255 at its own end. In this case ``states_size`` must be divisible by
     the number of shards.
     """
+    # TODO: It should be possible to return indices even when the input is sharded
     if not return_indices and not (mesh := get_abstract_mesh()).empty:
         spec = jax.typeof(states_p).sharding.spec
         if len(spec) > 0 and spec[0] is not None:
@@ -664,6 +665,8 @@ def get_xsource(
     `bundle` is the number of remote shards to be compared with the local shard at once; it must
     divide the number of shards and is ignored otherwise.
     """
+    # TODO: Remove the restriction on sorted_input once sharded uniquify with return_indices=True
+    # is realized
     if sorted_input and (axes := _states_sharding_axes(states_p)) is not None:
         xsource = _get_xsources_sharded(xsignature[None], states_p, axes, bundle)[0]
         return jax.reshard(xsource, P(get_abstract_mesh().axis_names))
