@@ -61,6 +61,12 @@ parser.add_argument("--z-cache", type=int, default=0, help="Z cache strategy.")
 parser.add_argument(
     "--shard-bundle", type=int, default=0, help="Number of shards to bundle when caching X sources."
 )
+parser.add_argument(
+    "--xsource-bundle",
+    type=int,
+    default=1,
+    help="Number of remote shards to compare with the local shard at once in get_xsource.",
+)
 parser.add_argument("--maxiter", type=int, default=1000, help="Maxiter parameter of LOCG.")
 parser.add_argument("--seed", type=int, default=12345, help="Random seed.")
 parser.add_argument("--tol", type=float, help="LOCG convergence tolerance.")
@@ -180,6 +186,7 @@ sqd_options = SQDOptions(
     return_niter=True,
     cache_strategy=(options.x_cache, options.z_cache),
     shard_bundle=options.shard_bundle,
+    xsource_bundle=options.xsource_bundle,
     locg_maxiter=options.maxiter,
     locg_tol=options.tol,
 )
@@ -198,6 +205,7 @@ if jax.process_index() == 0:
         out.attrs["x_cache"] = options.x_cache
         out.attrs["z_cache"] = options.z_cache
         out.attrs["shard_bundle"] = options.shard_bundle
+        out.attrs["xsource_bundle"] = options.xsource_bundle
         out.attrs["maxiter"] = options.maxiter
         out.attrs["tol"] = options.tol
         out.attrs["ndev"] = jax.device_count()
