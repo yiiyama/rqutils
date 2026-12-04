@@ -536,21 +536,26 @@ def _uniquify_states_sharded(
 
     1. Each device uniquifies its own shard independently, producing `states_size // n` sorted rows
        with 255-filled rows at the end.
-    2. Each device visits the other shards of the *original* (step 1) data one by one using
-       `ppermute`, and for each shard `R` with a higher index than its own, finds the rows of its
-       local shard that also appear in `R` using the same concatenate-and-stable-sort trick as in
-       `get_xsource`: with `R` placed first, `T[k] == T[k+1]` with `I[k]` in `R` and `I[k+1]` in
-       the local shard flags row `I[k+1] - m` of the local shard as a duplicate.
-    3. The flagged rows are removed, and the remaining rows are moved to the front of the local
-       shard, preserving their order.
+    2. The (step 1) shards are passed around the ring of devices with `ppermute`, so that at step
+       `t = 1, ..., n // 2` device `i` holds shard `j = (i + t) % n`. Device `i` finds the rows
+       that its local shard and shard `j` have in common using the same concatenate-and-stable-sort
+       trick as in `get_xsource`: with the rows of `j` placed first, `T[k] == T[k+1]` with `I[k]`
+       in `j` and `I[k+1]` in the local shard flags row `I[k+1] - m` of the local shard and row
+       `I[k]` of shard `j` as duplicates of each other. Of the two copies, the one in the shard with
+       the lower index is to be removed.
+    3. Because the unordered pair of shards `{i, j}` is visited from `i` when `j = i + t` for some
+       `t < n / 2` (and, for even `n`, from the lower-indexed device when `t = n / 2`), every pair
+       is compared exactly once and each device sorts only about `n / 2` times. If the copy to be
+       removed is in the local shard, the flag is recorded locally. Otherwise it is recorded in a
+       flag array that travels with the remote shard; after the last step the flag arrays are
+       sent back to the devices that own the shards with one more `ppermute`.
+    4. The flagged rows are removed and the remaining rows are moved to the front of the shard,
+       preserving their order.
 
-    A state present in the shards `i_1 < i_2 < ... < i_k` is removed from all but `i_k`: shard `i_j`
-    sees it in `i_k` when it visits that shard, whereas shard `i_k` skips all shards with lower
-    indices, so each pair of shards is checked in only one direction and one copy always survives.
-    Because shards that are skipped need not be compared at all, the sort is wrapped in a `cond`.
-
-    The sorts are over `2m` rows (`m = states_size // n`) rather than over all rows, which also
-    removes the limit on the array size imposed by `lax.sort`.
+    A state present in the shards `i_1 < i_2 < ... < i_k` is removed from all but `i_k`, since in
+    every comparison the copy in the lower-indexed shard is flagged and the flags depend only on
+    the shards from step 1. Each device sorts arrays of `2m` rows (`m = states_size // n`) rather
+    than the full array, which also removes the limit on the array size imposed by `lax.sort`.
     """
     axes = (axes,) if isinstance(axes, str) else tuple(axes)
     mesh = get_abstract_mesh()
@@ -558,8 +563,11 @@ def _uniquify_states_sharded(
     if states_size % nshards != 0:
         raise ValueError(f"states_size ({states_size}) must be divisible by {nshards}")
     m = states_size // nshards
+    nsteps = nshards // 2
     # Device i receives from device i + 1, so after t steps device i holds shard (i + t) % n
-    perm = [(i, (i - 1) % nshards) for i in range(nshards)]
+    perm_next = [(i, (i - 1) % nshards) for i in range(nshards)]
+    # Send back to the owner after nsteps steps
+    perm_home = [(i, (i + nsteps) % nshards) for i in range(nshards)]
 
     @jax.shard_map(in_specs=P(axes, None), out_specs=P(axes, None))
     def _local(block):
@@ -571,7 +579,7 @@ def _uniquify_states_sharded(
         my_idx = jax.lax.axis_index(axes)
         iota = jax.lax.iota(np.int32, 2 * m)
 
-        def flag_duplicates(remote, dup):
+        def flag_duplicates(t, remote, dup, rdup):
             joined = jnp.concatenate([remote, local], axis=0)
             *keys, idx = jax.lax.sort(tuple(joined.T) + (iota,), num_keys=nbytes)
             keys = jnp.stack(keys, axis=1)  # T
@@ -580,26 +588,38 @@ def _uniquify_states_sharded(
                 & (idx[:-1] < m)  # I[k] is in remote
                 & (idx[1:] >= m)  # I[k+1] is in local
             )
-            target = jnp.where(hit, idx[1:] - m, m)  # m is out of bounds -> dropped
-            return dup.at[target].set(True, mode="drop")
+            # The copy in the shard with the lower index is removed. The remote shard has the higher
+            # index unless the ring wrapped around.
+            remote_higher = my_idx + t < nshards
+            local_target = jnp.where(hit & remote_higher, idx[1:] - m, m)  # m -> dropped
+            remote_target = jnp.where(hit & ~remote_higher, idx[:-1], m)
+            dup = dup.at[local_target].set(True, mode="drop")
+            rdup = rdup.at[remote_target].set(True, mode="drop")
+            return dup, rdup
 
-        def check(t, remote, dup):
-            # Only shards with higher indices are compared
+        def check(t, remote, dup, rdup):
+            # Each pair of shards must be compared once. At t = n / 2 (even n), device i and device
+            # i + n / 2 hold each other's shards; the lower-indexed one does the work.
+            active = (2 * t < nshards) | (my_idx + t < nshards)
             return jax.lax.cond(
-                (my_idx + t) % nshards > my_idx, flag_duplicates, lambda r, d: d, remote, dup
+                active, flag_duplicates, lambda t, r, d, rd: (d, rd), t, remote, dup, rdup
             )
 
         def step(t, carry):
-            remote, dup = carry
+            remote, dup, rdup = carry
             # Issue the transfer first so that it can overlap with the sort
-            next_remote = jax.lax.ppermute(remote, axes, perm)
-            return next_remote, check(t, remote, dup)
+            next_remote = jax.lax.ppermute(remote, axes, perm_next)
+            dup, rdup = check(t, remote, dup, rdup)
+            # The flags of the remote shard travel with it
+            return next_remote, dup, jax.lax.ppermute(rdup, axes, perm_next)
 
-        # Initialize from local so that the carry is device-varying
+        # Initialize from local so that the carries are device-varying
         dup = jnp.zeros_like(local[:, 0], dtype=bool)
-        remote = jax.lax.ppermute(local, axes, perm)  # shard (my_idx + 1) % n
-        remote, dup = jax.lax.fori_loop(1, nshards - 1, step, (remote, dup))
-        dup = check(nshards - 1, remote, dup)
+        remote = jax.lax.ppermute(local, axes, perm_next)  # shard (my_idx + 1) % n
+        remote, dup, rdup = jax.lax.fori_loop(1, nsteps, step, (remote, dup, jnp.zeros_like(dup)))
+        dup, rdup = check(nsteps, remote, dup, rdup)
+        # rdup now belongs to shard (my_idx + nsteps) % n
+        dup |= jax.lax.ppermute(rdup, axes, perm_home)
 
         # Move the surviving rows to the front
         keep = jnp.logical_not(dup) & (local[:, 0] >> 7 == 0)
