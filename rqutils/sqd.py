@@ -226,9 +226,11 @@ def sqd(
         states_size = states.shape[0]
     if states_size < states.shape[0]:
         raise ValueError("states_size smaller than the states array length")
-    if not (mesh := get_abstract_mesh()).empty and (resid := states_size % mesh.size) != 0:
-        logdebug("Adjusting states_size to make the array divisible by %d", mesh.size)
-        states_size += mesh.size - resid
+    if (options.cache_strategy[0] > 0
+            and (mesh_size := get_abstract_mesh().size) > 1
+            and (resid := states_size % mesh_size) != 0):
+        logdebug("Adjusting states_size to make the array divisible by %d", mesh_size)
+        states_size += mesh_size - resid
 
     if not isinstance(hamiltonian, PauliSumXZ):
         hamiltonian = PauliSumXZ.from_paulisum(hamiltonian, force_real=True, add_padding=True)
@@ -238,7 +240,7 @@ def sqd(
     # We need to insert the bit with pad() at this point because packbits() fills from the left
     # Perhaps write a new ufunc if this becomes too slow for very large input?
     states_p = np.packbits(np.pad(states.astype(np.uint8), {1: (1, 0)}), axis=1)
-    if (pad_size := states_size > states_p.shape[0]) > 0:
+    if (pad_size := states_size - states_p.shape[0]) > 0:
         states_p = np.pad(states_p, {0: (0, pad_size)}, constant_values=255)
 
     logdebug("Starting SQD with array size %s", states_size)
@@ -251,18 +253,9 @@ def sqd(
 
     retval = (eigval,)
     if options.return_eigvec:
-        eigvec, states_u = result[1:3]
-        if mesh.size > 1:
-            eigvec = jax.reshard(eigvec, P(None))
-            states_u = jax.reshard(states_u, P(None, None))
-        # Fill-in entries are not necessarily at the end if the states were uniquified shard-wise
-        valid = np.asarray(states_u[:, 0]) >> 7 == 0
-        basis_states = np.unpackbits(np.asarray(states_u)[valid], axis=-1)[
-            :, 1 : 1 + states.shape[1]
-        ]
-        retval += (np.array(eigvec)[valid], basis_states)
+        retval += format_eigvec(result[1], result[2], states.shape[1])
     if options.return_niter:
-        retval += (result[-1],)
+        retval += (int(result[-1]),)
     return retval
 
 
@@ -319,7 +312,7 @@ def run_sqd(
     states_p: PackedStateList,
     options: SQDOptions | None = None,
     log_level: int = logging.INFO,
-) -> tuple[float] | tuple[float, jax.Array, jax.Array, int]:
+) -> tuple[Any, ...]:
     """JIT-compiled part of the SQD function."""
     mesh = get_abstract_mesh()
     axis_names = mesh.axis_names
@@ -331,7 +324,7 @@ def run_sqd(
     if (options.cache_strategy[0] > 0
             and mesh.size > 1
             and states_size % mesh.size == 0
-            and _states_sharding_axes(states_p) is None):
+            and _sharding_axes(states_p) is None):
         logdebug("Resharding states_p over axes %s", axis_names)
         states_p = jax.reshard(states_p, P(axis_names, None))
 
@@ -417,25 +410,12 @@ def run_sqd(
         vspace=(states_size, hamiltonian.c.dtype),
         log_level=log_level,
     )
+
     result = (eigval,)
-
     if options.return_eigvec:
-        if mesh.size > 1:
-            @jax.shard_map(in_specs=(P(axis_names, None),), out_specs=P())
-            def get_subspace_dim(block):
-                # (block size) if fill is not in block, 0 if block is all fill, some other value
-                # if the boundary is in the block. There is only one such block.
-                idx = jnp.searchsorted(block[:, 0] >> 7, 1)
-                return jax.lax.psum(idx, axis_names)
-
-            subspace_dim = get_subspace_dim(states_u)
-        else:
-            subspace_dim = jnp.searchsorted(states_u[:, 0] >> 7, 1)
-        result += (eigvec, states_u, subspace_dim)
-
+        result += (eigvec, states_u)
     if options.return_niter:
         result += (niter,)
-
     return result
 
 
@@ -493,7 +473,7 @@ def uniquify_states(states_p: PackedStateList) -> PackedStateList:
     The returned array will have the same shape as the input, and contains exactly one copy of all
     distinct state bitstrings and as many copies of invalid (all 1) bitstrings as necessary.
     """
-    if (axes := _states_sharding_axes(states_p)) is not None:
+    if (axes := _sharding_axes(states_p)) is not None:
         logdebug("Calling _uniquify_states_sharded from uniquify_states")
         return _uniquify_states_sharded(states_p, axes)
 
@@ -629,7 +609,7 @@ def get_xsource(
     if not unique_input:
         states_p = uniquify_states(states_p)
 
-    if (axes := _states_sharding_axes(states_p)) is not None:
+    if (axes := _sharding_axes(states_p)) is not None:
         logdebug("Calling _get_xsources_sharded from get_xsource with bundle factor %d", bundle)
         return _get_xsources_sharded(xsignature[None], states_p, axes, bundle)[0]
 
@@ -656,7 +636,7 @@ def get_xsources(
     if not unique_input:
         states_p = uniquify_states(states_p)
 
-    if (axes := _states_sharding_axes(states_p)) is not None:
+    if (axes := _sharding_axes(states_p)) is not None:
         logdebug("Calling _get_xsources_sharded from get_xsources with bundle factor %d", bundle)
         return _get_xsources_sharded(xsignatures, states_p, axes, bundle)
 
@@ -997,11 +977,64 @@ def make_x_cached_matvec(matvec: Callable, in_specs: tuple[P, ...], bundle: int 
     return _matvec
 
 
-def _states_sharding_axes(states_p: PackedStateList) -> str | tuple[str, ...] | None:
-    """Return the mesh axes along which axis 0 of states_p is sharded, or None."""
+@jax.jit
+def _pack_eigvec(eigvec: jax.Array, states_u: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    valid = jnp.equal(states_u[:, 0] >> 7, 0)
+    cumsum = jnp.cumsum(valid, dtype=np.int32)
+    position = jnp.where(valid, cumsum - 1, eigvec.shape[0])
+    eigvec = jnp.zeros_like(eigvec).at[position].set(eigvec)
+    states_u = jnp.full_like(states_u, 255).at[position].set(states_u)
+    return eigvec, states_u, cumsum[-1]
+
+
+def format_eigvec(eigvec, states_u, num_qubits):
+    if (axes := _sharding_axes(eigvec)) is None:
+        eigvec, states_u, subspace_dim = _pack_eigvec(eigvec, states_u)
+        eigvec = np.array(eigvec[:subspace_dim])
+        basis_states = np.unpackbits(states_u[:subspace_dim], axis=1)[:, 1:1 + num_qubits]
+    else:
+        @jax.jit
+        @jax.shard_map(
+            in_specs=(P(axes), P(axes, None)),
+            out_specs=(P(axes), P(axes, None), P(axes))
+        )
+        def _pack(v, s):
+            v, s, n = _pack_eigvec(v, s)
+            return v, s, n[None]
+
+        eigvec_sh, states_u_sh, subspace_dims = _pack(eigvec, states_u)
+        subspace_dims = np.array(jax.reshard(subspace_dims, P(None)))
+        subspace_dim = np.sum(subspace_dims)
+
+        @jax.jit
+        @jax.shard_map(in_specs=(P(axes), P(axes, None), P()), out_specs=P(None))
+        def get_shards(v, s, shard_idx):
+            my_idx = jax.lax.axis_index(axes)
+            return (
+                jax.lax.psum(v * (shard_idx == my_idx), axes),
+                jax.lax.psum(s * (shard_idx == my_idx), axes)
+            )            
+
+        eigvec = np.empty(subspace_dim, dtype=eigvec.dtype)
+        basis_states = np.empty((subspace_dim, num_qubits), dtype=np.uint8)
+
+        start = 0
+        for ishard, ndim in enumerate(subspace_dims):
+            vshard, sshard = get_shards(eigvec_sh, states_u_sh, ishard)
+            eigvec[start:start + ndim] = vshard[:ndim]
+            basis_states[start:start + ndim] = np.unpackbits(
+                sshard[:ndim], axis=1
+            )[:, 1:1 + num_qubits]
+            start += ndim
+
+    return eigvec, basis_states
+
+
+def _sharding_axes(array: jax.Array) -> str | tuple[str, ...] | None:
+    """Return the mesh axes along which axis 0 of the input array is sharded, or None."""
     if get_abstract_mesh().empty:
         return None
-    spec = jax.typeof(states_p).sharding.spec
+    spec = jax.typeof(array).sharding.spec
     if len(spec) > 0 and spec[0] is not None:
         return spec[0]
     return None
