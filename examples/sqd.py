@@ -38,7 +38,7 @@ from jax.sharding import PartitionSpec as P
 from qiskit.quantum_info import SparsePauliOp
 
 from rqutils.paulis.symplectic import PauliSumXZ
-from rqutils.sqd import SQDOptions, run_sqd
+from rqutils.sqd import SQDOptions, format_eigvec, run_sqd, sqd
 
 LOG = logging.getLogger(__name__)
 
@@ -199,10 +199,19 @@ def setup_mpi():
 def setup_multigpu(gpus: str, localmpi: bool):
     if localmpi:
         from mpi4py import MPI
-
+        
         comm = MPI.COMM_WORLD
-        os.environ["CUDA_VISIBLE_DEVICES"] = gpus.split(",")[comm.Get_rank()]
-        jax.distributed.initialize("localhost:10000", comm.Get_size(), comm.Get_rank())
+
+        device_ids = list(map(int, gpus.split(",")))
+        if len(device_ids) != comm.Get_size():
+            raise ValueError("Number of GPUs does not match the number of processes")
+
+        jax.distributed.initialize(
+            "localhost:10000",
+            comm.Get_size(),
+            comm.Get_rank(),
+            local_device_ids=[device_ids[comm.Get_rank()]]
+        )
         loginfo("Using MPI for local inter-process communication")
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpus
@@ -262,10 +271,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--gpus", metavar="LIST", help='Comma-separated list of device IDs (e.g. "0,1,2,3") or "mpi".'
     )
+    parser.add_argument("--save-eigvec", action="store_true")
     parser.add_argument("--out", default="sqd.h5", help="Output file name.")
     parser.add_argument("--localmpi", action="store_true")
     parser.add_argument("--profile")
     parser.add_argument("--log-level", default="INFO", help="Logging verbosity level.")
+    parser.add_argument("--test-sqd", action="store_true")
     options = parser.parse_args()
 
     log_level = getattr(logging, options.log_level.upper())
@@ -300,7 +311,7 @@ if __name__ == "__main__":
         options.tol = float(np.finfo(np.float64).eps)
 
     sqd_options = SQDOptions(
-        return_eigvec=False,
+        return_eigvec=options.save_eigvec,
         return_niter=True,
         cache_strategy=(options.x_cache, options.z_cache),
         shard_bundle=options.shard_bundle,
@@ -314,9 +325,20 @@ if __name__ == "__main__":
     if options.profile:
         jax.profiler.start_trace(options.profile)
 
-    eigval, niter = run_sqd(
-        hamiltonian, states_p, options=sqd_options, log_level=log_level
-    )
+    if options.test_sqd:
+        states = np.unpackbits(states_p, axis=1)[:, 1:]
+        result = sqd(hamiltonian, states, options=sqd_options)
+        if options.save_eigvec:
+            eigvec, basis_states = result[1:3]
+    else:
+        result = run_sqd(
+            hamiltonian, states_p, options=sqd_options, log_level=log_level
+        )
+        if options.save_eigvec:
+            eigvec, basis_states = format_eigvec(result[1], result[2], options.num_qubits)
+
+    eigval = result[0]
+    niter = result[-1]
 
     if options.profile:
         jax.profiler.stop_trace()
@@ -333,9 +355,11 @@ if __name__ == "__main__":
     if jax.process_index() == 0:
         with h5py.File(options.out, "w") as out:
             out.attrs["num_qubits"] = options.num_qubits
-            out.attrs["tfim"] = options.tfim
-            out.attrs["hx"] = options.hx
-            out.attrs["num_paulis"] = options.num_paulis
+            if options.tfim:
+                out.attrs["tfim"] = options.tfim
+                out.attrs["hx"] = options.hx
+            else:
+                out.attrs["num_paulis"] = options.num_paulis
             out.attrs["subspace_frac"] = options.subspace_frac
             out.attrs["x_cache"] = options.x_cache
             out.attrs["z_cache"] = options.z_cache
@@ -348,3 +372,6 @@ if __name__ == "__main__":
             out.create_dataset("eigval", data=eigval)
             out.create_dataset("niter", data=niter)
             out.create_dataset("time", data=end - start)
+            if options.save_eigvec:
+                out.create_dataset("eigvec", data=eigvec)
+                out.create_dataset("basis_states", data=basis_states)
