@@ -307,7 +307,7 @@ def _ground_locg_callable(
 
         theta, xnext, ynext, rnext, kappa = jax.lax.cond(
             norm_rcurr == 0.0,
-            lambda: (state[0], xcurr, jnp.zeros_like(xcurr), rcurr, jnp.zeros(2)),
+            lambda: (state[0], xcurr, jnp.zeros_like(xcurr), rcurr, jnp.zeros(2, dtype=xcurr.dtype)),
             r_nonnull,
         )
 
